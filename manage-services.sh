@@ -1,5 +1,6 @@
 #!/bin/bash
-# Cursor Remote Control 服务管理脚本（增强版）
+# Cursor Remote Control 服务管理脚本（飞书私人模式）
+# 默认只管理飞书；其他 IM 目录保留但不由本脚本启动。
 # 支持两种运行模式：
 #   1. 简单模式（nohup）：适合开发测试
 #   2. 系统服务（launchd）：适合生产环境，开机自启、崩溃自动重启
@@ -10,12 +11,10 @@ set -e
 
 PROJECT_ROOT="$(cd "$(dirname "$0")" && pwd)"
 PLIST_DIR="$HOME/Library/LaunchAgents"
+# 私人模式：仅维护飞书
+PLATFORM_DIRS=(feishu)
 SERVICES=(
     "com.cursor-feishu"
-    "com.dingtalk-cursor-claw"
-    "com.wecom-cursor-claw"
-    "com.wechat-cursor-claw"
-    "com.cursor-telegram"
 )
 
 # 检测是否已安装为 launchd 服务
@@ -41,7 +40,7 @@ detect_mode() {
     fi
     
     # 检查是否有手动启动的进程（精确匹配 start.ts 和 server.ts）
-    if pgrep -f "bun run.*(feishu|dingtalk|wecom|wechat|telegram)/(start|server)" > /dev/null 2>&1; then
+    if pgrep -f "bun run.*feishu/(start|server)" > /dev/null 2>&1; then
         echo "manual"
         return
     fi
@@ -52,13 +51,13 @@ detect_mode() {
 # ========== launchd 模式函数 ==========
 
 install_launchd() {
-    echo "📦 安装为系统服务（launchd）..."
+    echo "📦 安装飞书为系统服务（launchd）..."
     echo ""
     
     # 检查每个子项目的 service.sh
     local installed=0
     
-    for dir in feishu dingtalk wecom wechat telegram; do
+    for dir in "${PLATFORM_DIRS[@]}"; do
         if [ -f "$PROJECT_ROOT/$dir/service.sh" ]; then
             echo "  安装 $dir 服务..."
             cd "$PROJECT_ROOT/$dir"
@@ -71,7 +70,7 @@ install_launchd() {
     
     echo ""
     if [ $installed -gt 0 ]; then
-        echo "✅ 成功安装 $installed 个服务"
+        echo "✅ 成功安装 $installed 个服务（飞书私人模式）"
         echo ""
         echo "特性："
         echo "  ✅ 开机自动启动"
@@ -132,59 +131,40 @@ stop_launchd() {
     # 给进程 2 秒时间优雅退出
     sleep 2
     
-    # 强制清理残留进程
-    ps aux | grep -E "bun run.*/(dingtalk|feishu|wecom|wechat|telegram)/" | grep -v grep | awk '{print $2}' | xargs kill -9 2>/dev/null || true
-    ps aux | grep -E "caffeinate.*/(dingtalk|feishu|wecom|wechat|telegram)/" | grep -v grep | awk '{print $2}' | xargs kill -9 2>/dev/null || true
+    # 强制清理残留进程（仅飞书）
+    ps aux | grep -E "bun run.*/feishu/" | grep -v grep | awk '{print $2}' | xargs kill -9 2>/dev/null || true
+    ps aux | grep -E "caffeinate.*/feishu/" | grep -v grep | awk '{print $2}' | xargs kill -9 2>/dev/null || true
     
-    echo "  ✅ 所有服务已停止"
+    echo "  ✅ 飞书服务已停止"
 }
 
 # ========== 简单模式函数 ==========
 
 start_manual() {
-    echo "🚀 启动所有服务（简单模式）..."
+    echo "🚀 启动飞书服务（简单模式 / 私人模式）..."
     
     cd "$PROJECT_ROOT/feishu"
     nohup bun run start-with-keepawake.ts > /tmp/feishu-cursor.log 2>&1 &
     echo "  ✅ 飞书服务已启动 (PID: $!)"
     
-    cd "$PROJECT_ROOT/dingtalk"
-    nohup bun run start-with-keepawake.ts > /tmp/dingtalk-cursor.log 2>&1 &
-    echo "  ✅ 钉钉服务已启动 (PID: $!)"
-    
-    cd "$PROJECT_ROOT/wecom"
-    nohup bun run start-with-keepawake.ts > /tmp/wecom-cursor.log 2>&1 &
-    echo "  ✅ 企业微信服务已启动 (PID: $!)"
-    
-    cd "$PROJECT_ROOT/wechat"
-    nohup bun run start-with-keepawake.ts > /tmp/wechat-cursor.log 2>&1 &
-    echo "  ✅ 微信个人号服务已启动 (PID: $!)"
-    
-    if [ -f "$PROJECT_ROOT/telegram/.env" ]; then
-        cd "$PROJECT_ROOT/telegram"
-        nohup bun run start-with-keepawake.ts > /tmp/telegram-cursor.log 2>&1 &
-        echo "  ✅ Telegram 服务已启动 (PID: $!)"
-    else
-        echo "  ⚠️  Telegram: 跳过（.env 未配置）"
-    fi
-    
     sleep 3
     echo ""
-    echo "✅ 所有服务已启动"
+    echo "✅ 飞书服务已启动"
     echo ""
     echo "💡 提示：简单模式不支持开机自启和崩溃重启"
     echo "   如需这些特性，请使用: bash manage-services.sh install"
 }
 
 stop_manual() {
-    echo "🛑 停止所有服务..."
+    echo "🛑 停止飞书服务..."
     
-    pkill -9 -f "cursor-remote-control/(feishu|dingtalk|wecom|wechat|telegram)" 2>/dev/null || true
+    pkill -9 -f "cursor-remote-control/feishu" 2>/dev/null || true
+    pkill -9 -f "bun run.*/feishu/" 2>/dev/null || true
     sleep 2
     
-    REMAINING=$(pgrep -f "cursor-remote-control/(feishu|dingtalk|wecom|wechat|telegram)" 2>/dev/null | wc -l || echo "0")
+    REMAINING=$(pgrep -f "bun run.*feishu/(start|server)" 2>/dev/null | wc -l || echo "0")
     if [[ "$REMAINING" -eq 0 ]]; then
-        echo "  ✅ 所有服务已停止"
+        echo "  ✅ 飞书服务已停止"
     else
         echo "  ⚠️  还有 $REMAINING 个残留进程"
     fi
@@ -213,7 +193,7 @@ smart_stop() {
 }
 
 smart_restart() {
-    echo "🔄 重启所有服务..."
+    echo "🔄 重启飞书服务..."
     echo ""
     
     smart_stop
@@ -230,7 +210,7 @@ smart_restart() {
 show_status() {
     local mode=$(detect_mode)
     
-    echo "📊 服务状态"
+    echo "📊 服务状态（飞书私人模式）"
     echo ""
     echo "【运行模式】"
     
@@ -262,10 +242,6 @@ show_status() {
     echo "【进程状态】"
     
     FEISHU_PID=$(pgrep -f 'feishu/start.ts' | head -1 || echo "")
-    DINGTALK_PID=$(pgrep -f 'dingtalk/start.ts' | head -1 || echo "")
-    WECOM_PID=$(pgrep -f 'wecom/start.ts' | grep -v keepawake | head -1 || echo "")
-    WECHAT_PID=$(pgrep -f 'wechat/start.ts' | grep -v keepawake | head -1 || echo "")
-    TELEGRAM_PID=$(pgrep -f 'telegram/start.ts' | grep -v keepawake | head -1 || echo "")
     
     if [[ -n "$FEISHU_PID" ]]; then
         FEISHU_CAFF=$(pgrep -f "caffeinate.*feishu" | head -1 || echo "")
@@ -274,50 +250,14 @@ show_status() {
         echo "  🔴 飞书:       未运行"
     fi
     
-    if [[ -n "$DINGTALK_PID" ]]; then
-        DINGTALK_CAFF=$(pgrep -f "caffeinate.*dingtalk" | head -1 || echo "")
-        echo "  🟢 钉钉:       PID $DINGTALK_PID (caffeinate: $DINGTALK_CAFF)"
-    else
-        echo "  🔴 钉钉:       未运行"
-    fi
-    
-    if [[ -n "$WECOM_PID" ]]; then
-        WECOM_CAFF=$(pgrep -f "caffeinate.*wecom" | head -1 || echo "")
-        echo "  🟢 企业微信:   PID $WECOM_PID (caffeinate: $WECOM_CAFF)"
-    else
-        echo "  🔴 企业微信:   未运行"
-    fi
-    
-    if [[ -n "$WECHAT_PID" ]]; then
-        WECHAT_CAFF=$(pgrep -f "caffeinate.*wechat" | head -1 || echo "")
-        echo "  🟢 微信个人号: PID $WECHAT_PID (caffeinate: $WECHAT_CAFF)"
-    else
-        echo "  🔴 微信个人号: 未运行"
-    fi
-    
-    if [[ -n "$TELEGRAM_PID" ]]; then
-        TELEGRAM_CAFF=$(pgrep -f "caffeinate.*telegram" | head -1 || echo "")
-        echo "  🟢 Telegram:   PID $TELEGRAM_PID (caffeinate: $TELEGRAM_CAFF)"
-    else
-        if [ -f "$PROJECT_ROOT/telegram/.env" ]; then
-            echo "  🔴 Telegram:   未运行"
-        else
-            echo "  ⚪ Telegram:   未配置（缺少 .env）"
-        fi
-    fi
-    
     echo ""
     echo "【防休眠】"
-    CAFF_COUNT=$(pmset -g assertions | grep -c "caffeinate" || echo "0")
+    CAFF_COUNT=$(pmset -g assertions 2>/dev/null | grep -c "caffeinate" || echo "0")
     echo "  ✅ $CAFF_COUNT 个 caffeinate 进程正在防止系统休眠"
     
     echo ""
     echo "【日志文件】"
     echo "  飞书:     tail -f /tmp/feishu-cursor.log"
-    echo "  钉钉:     tail -f /tmp/dingtalk-cursor.log"
-    echo "  企业微信: tail -f /tmp/wecom-cursor.log"
-    echo "  微信:     tail -f /tmp/wechat-cursor.log"
-    echo "  Telegram: tail -f /tmp/telegram-cursor.log"
 }
 
 # ========== 清理重复进程 ==========
@@ -326,8 +266,8 @@ clean_duplicates() {
     echo "🧹 清理重复进程..."
     echo ""
     
-    # 获取所有进程 PID
-    all_pids=$(ps aux | grep -E "bun run.*/(dingtalk|feishu|wecom|wechat|telegram)/" | grep -v grep | awk '{print $2}' | sort)
+    # 获取所有飞书相关进程 PID
+    all_pids=$(ps aux | grep -E "bun run.*/feishu/" | grep -v grep | awk '{print $2}' | sort)
     
     if [ -z "$all_pids" ]; then
         echo "没有运行中的进程"
@@ -381,25 +321,12 @@ show_logs() {
     local service=$1
     
     case "$service" in
-        feishu)
+        feishu|"")
             tail -f /tmp/feishu-cursor.log
             ;;
-        dingtalk)
-            tail -f /tmp/dingtalk-cursor.log
-            ;;
-        wecom)
-            tail -f /tmp/wecom-cursor.log
-            ;;
-        wechat)
-            tail -f /tmp/wechat-cursor.log
-            ;;
-        telegram)
-            tail -f /tmp/telegram-cursor.log
-            ;;
         *)
-            echo "❌ 未知服务: $service"
-            echo ""
-            echo "可用服务: feishu, dingtalk, wecom, wechat, telegram"
+            echo "❌ 私人模式仅支持飞书日志: feishu"
+            echo "   其他平台目录保留但不维护。"
             exit 1
             ;;
     esac
@@ -408,15 +335,15 @@ show_logs() {
 # ========== 帮助信息 ==========
 
 show_help() {
-    echo "Cursor Remote Control 服务管理（增强版）"
+    echo "Cursor Remote Control 服务管理（飞书私人模式）"
     echo ""
     echo "用法: bash manage-services.sh <命令> [参数]"
     echo ""
     echo "基础命令:"
-    echo "  status              查看服务状态"
-    echo "  start               启动所有服务（智能检测模式）"
-    echo "  stop                停止所有服务"
-    echo "  restart             重启所有服务"
+    echo "  status              查看飞书服务状态"
+    echo "  start               启动飞书服务"
+    echo "  stop                停止飞书服务"
+    echo "  restart             重启飞书服务"
     echo ""
     echo "系统服务（launchd）:"
     echo "  install             安装为系统服务（开机自启、崩溃重启）"
@@ -424,18 +351,17 @@ show_help() {
     echo ""
     echo "维护命令:"
     echo "  clean               清理重复进程"
-    echo "  logs <service>      查看日志（feishu/dingtalk/wecom/wechat/telegram）"
+    echo "  logs [feishu]       查看飞书日志"
     echo ""
     echo "示例:"
-    echo "  bash manage-services.sh status          # 查看状态"
-    echo "  bash manage-services.sh install         # 安装为系统服务"
-    echo "  bash manage-services.sh restart         # 重启服务"
-    echo "  bash manage-services.sh logs feishu     # 查看飞书日志"
+    echo "  bash manage-services.sh status"
+    echo "  bash manage-services.sh install"
+    echo "  bash manage-services.sh restart"
+    echo "  bash manage-services.sh logs"
     echo ""
-    echo "💡 提示:"
-    echo "  - 首次使用建议执行 'install' 安装为系统服务"
-    echo "  - 系统服务支持开机自启和崩溃自动重启"
-    echo "  - 'start/stop/restart' 会自动检测并使用合适的模式"
+    echo "🔒 私人模式:"
+    echo "  - 仅管理飞书；请在 feishu/.env 配置 ALLOWED_USER_IDS"
+    echo "  - bridge 仅绑定 127.0.0.1，需 BRIDGE_API_KEY"
 }
 
 # ========== 主逻辑 ==========

@@ -49,6 +49,8 @@ const AGENT_BIN = process.env.AGENT_BIN || resolve(HOME, ".local/bin/agent");
 interface EnvConfig {
 	CURSOR_API_KEY: string;
 	CURSOR_MODEL: string;
+	/** 本机 OpenAI 桥接鉴权；未配置则拒绝执行 Agent 的 API */
+	BRIDGE_API_KEY: string;
 }
 
 function parseEnv(): EnvConfig {
@@ -72,6 +74,7 @@ function parseEnv(): EnvConfig {
 	return {
 		CURSOR_API_KEY: env.CURSOR_API_KEY || "",
 		CURSOR_MODEL: env.CURSOR_MODEL || '',
+		BRIDGE_API_KEY: env.BRIDGE_API_KEY || "",
 	};
 }
 
@@ -195,21 +198,51 @@ function runAgent(prompt: string): Promise<string> {
 	});
 }
 
-// ── HTTP 服务 ────────────────────────────────────
+// ── HTTP 服务（仅本机回环，禁止对外暴露）────────
+const HOSTNAME = "127.0.0.1";
 const PORT = 9801;
 let activeRequests = 0;
+
+/** 校验 Bridge 鉴权；健康检查可跳过 */
+function requireBridgeAuth(req: Request): Response | null {
+	const expected = config.BRIDGE_API_KEY?.trim();
+	if (!expected) {
+		return Response.json(
+			{
+				error: {
+					message: "BRIDGE_API_KEY 未配置：请在平台 .env 中设置后重启 bridge",
+					type: "auth_error",
+				},
+			},
+			{ status: 503 },
+		);
+	}
+	const auth = req.headers.get("authorization") || "";
+	const bearer = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
+	const apiKey = (req.headers.get("x-api-key") || "").trim();
+	if (bearer === expected || apiKey === expected) return null;
+	return Response.json(
+		{ error: { message: "Unauthorized", type: "auth_error" } },
+		{ status: 401 },
+	);
+}
 
 async function handleRequest(req: Request): Promise<Response> {
 	const url = new URL(req.url);
 
-	// 健康检查
+	// 健康检查（仅本机可达，不跑 Agent）
 	if (url.pathname === "/health" || (req.method === "GET" && url.pathname === "/")) {
 		return Response.json({
 			ok: true,
 			active: activeRequests,
 			model: config.CURSOR_MODEL,
+			bind: `${HOSTNAME}:${PORT}`,
+			authConfigured: Boolean(config.BRIDGE_API_KEY?.trim()),
 		});
 	}
+
+	const authErr = requireBridgeAuth(req);
+	if (authErr) return authErr;
 
 	// OpenAI: 列出模型
 	if (url.pathname === "/v1/models" || url.pathname === "/models") {
@@ -309,18 +342,25 @@ async function handleRequest(req: Request): Promise<Response> {
 }
 
 // ── 启动 ─────────────────────────────────────────
+if (!config.BRIDGE_API_KEY?.trim()) {
+	console.error("\n❌ BRIDGE_API_KEY 未配置，拒绝启动 bridge（私人模式）");
+	console.error(`   请在 ${platform}/.env 中设置: BRIDGE_API_KEY=一串随机长密钥\n`);
+	process.exit(1);
+}
+
 console.log(`
 ┌─────────────────────────────────────────────────┐
 │  Cursor Agent CLI → OpenAI API 桥接服务         │
+│  私人模式: 仅 127.0.0.1 + Bearer 鉴权           │
 ├─────────────────────────────────────────────────┤
 │  平台: ${platform}
-│  端口: ${PORT}
+│  绑定: http://${HOSTNAME}:${PORT}  （不对外暴露）
 │  模型: ${config.CURSOR_MODEL || getDefaultModel()}
 │  Key:  ...${config.CURSOR_API_KEY.slice(-8)}
 │
 │  OpenClaw provider 配置:
-│    baseUrl: http://localhost:${PORT}/v1
-│    apiKey:  local
+│    baseUrl: http://${HOSTNAME}:${PORT}/v1
+│    apiKey:  <与 .env 中 BRIDGE_API_KEY 相同>
 │    model:   cursor-agent
 │
 │  热更换: 编辑 ${platform}/.env 即可更换 Cursor API Key
@@ -328,8 +368,9 @@ console.log(`
 `);
 
 Bun.serve({
+	hostname: HOSTNAME,
 	port: PORT,
 	fetch: handleRequest,
 });
 
-console.log(`API 桥接服务已启动: http://localhost:${PORT}`);
+console.log(`API 桥接服务已启动: http://${HOSTNAME}:${PORT}（仅本机）`);

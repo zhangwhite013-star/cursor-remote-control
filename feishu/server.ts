@@ -33,6 +33,7 @@ import { IdeReplyWatcher } from "../shared/ide-reply-watcher.js";
 // import { ReconnectManager } from "../shared/reconnect-manager.js";  // 已移除，SDK 自带重连
 import { tryRecordMessagePersistent } from "./feishu/dedup.js";
 import { sendMediaFeishu } from "./feishu/media.js";
+import { resolveFeishuAllowlistMatch } from "./feishu/policy.js";
 
 // ── 进程锁（防止多实例运行）──────────────────────
 const processLock = new ProcessLock("feishu");
@@ -75,8 +76,19 @@ interface EnvConfig {
 	VOLC_STT_ACCESS_TOKEN: string;
 	VOLC_EMBEDDING_API_KEY: string;
 	VOLC_EMBEDDING_MODEL: string;
+	/** 逗号分隔的飞书用户 ID（open_id / user_id），私人模式强制必填 */
+	ALLOWED_USER_IDS: string;
 	MEMORY_TEMPORAL_DECAY_HALF_LIFE?: string;
 	MEMORY_MMR_LAMBDA?: string;
+}
+
+/** 解析白名单；私人模式禁止通配符 * */
+function parseAllowedUserIds(raw: string): string[] {
+	return raw
+		.split(/[,，\s]+/)
+		.map((s) => s.trim())
+		.filter(Boolean)
+		.filter((s) => s !== "*");
 }
 
 interface AgentEnv extends NodeJS.ProcessEnv {
@@ -114,14 +126,21 @@ function loadEnv(): EnvConfig {
 		VOLC_STT_ACCESS_TOKEN: env.VOLC_STT_ACCESS_TOKEN || "",
 		VOLC_EMBEDDING_API_KEY: env.VOLC_EMBEDDING_API_KEY || "",
 		VOLC_EMBEDDING_MODEL: env.VOLC_EMBEDDING_MODEL || "doubao-embedding-vision-250615",
+		ALLOWED_USER_IDS: env.ALLOWED_USER_IDS || "",
 	};
 }
 
 const config = loadEnv();
+
+function getAllowFrom(): string[] {
+	return parseAllowedUserIds(config.ALLOWED_USER_IDS);
+}
+
 watchFile(ENV_PATH, { interval: 2000 }, () => {
 	try {
 		const prev = config.CURSOR_API_KEY;
 		const prevModel = config.CURSOR_MODEL;
+		const prevAllow = config.ALLOWED_USER_IDS;
 		const newConfig = loadEnv();
 		Object.assign(config, newConfig);
 		if (config.CURSOR_API_KEY !== prev) {
@@ -129,6 +148,13 @@ watchFile(ENV_PATH, { interval: 2000 }, () => {
 		}
 		if (config.CURSOR_MODEL !== prevModel) {
 			console.log(`[热更新] 模型已切换: ${prevModel} → ${config.CURSOR_MODEL}`);
+		}
+		if (config.ALLOWED_USER_IDS !== prevAllow) {
+			const n = getAllowFrom().length;
+			console.log(`[热更新] 白名单已更新（${n} 个用户）`);
+			if (n === 0) {
+				console.error("[热更新] ⚠️ ALLOWED_USER_IDS 为空，所有消息将被拒绝");
+			}
 		}
 	} catch {}
 });
@@ -2911,6 +2937,45 @@ dispatcher.register({
 		const chatId = msg.chat_id as string;
 		const chatType = (msg.chat_type as string) || "p2p";
 		const content = msg.content as string;
+
+		// 私人模式：强制发送者白名单
+		const sender = ev.sender as {
+			sender_id?: { open_id?: string; user_id?: string; union_id?: string };
+			sender_type?: string;
+		} | undefined;
+		const senderOpenId = sender?.sender_id?.open_id || "";
+		const senderUserId = sender?.sender_id?.user_id || "";
+		const senderUnionId = sender?.sender_id?.union_id || "";
+		const primarySenderId = senderOpenId || senderUserId || senderUnionId;
+		const allowFrom = getAllowFrom();
+		if (allowFrom.length === 0) {
+			console.error("[白名单] ⛔ ALLOWED_USER_IDS 未配置，拒绝所有消息");
+			if (messageId) {
+				await replyCard(
+					messageId,
+					"⚠️ **服务未完成安全配置**\n\n请在 `feishu/.env` 中设置 `ALLOWED_USER_IDS`（你的飞书 open_id）。",
+					{ title: "安全拦截", color: "red" },
+				).catch(() => {});
+			}
+			return;
+		}
+		const allowMatch = resolveFeishuAllowlistMatch({
+			allowFrom,
+			senderId: primarySenderId,
+			senderIds: [senderOpenId, senderUserId, senderUnionId],
+		});
+		if (!allowMatch.allowed) {
+			console.log(
+				`[白名单] ⛔ 拒绝用户 ${primarySenderId || "(unknown)"}（不在 ALLOWED_USER_IDS 中）`,
+			);
+			if (messageId) {
+				await replyCard(messageId, "抱歉，你不在授权名单中，无法使用此机器人。", {
+					title: "无权限",
+					color: "orange",
+				}).catch(() => {});
+			}
+			return;
+		}
 		
 		// 参数有效性检查
 		if (!messageId || !chatId) {
@@ -2918,7 +2983,7 @@ dispatcher.register({
 			return;
 		}
 
-		console.log(`[消息] 收到消息 messageId=${messageId.slice(0, 20)}... type=${messageType}`);
+		console.log(`[消息] 收到消息 messageId=${messageId.slice(0, 20)}... type=${messageType} sender=${primarySenderId.slice(0, 12)}...`);
 		const allowed = await shouldProcessMessage(messageId);
 		if (!allowed) {
 			console.log(`[去重] ❌ 跳过重复消息 messageId=${messageId.slice(0, 20)}...`);
@@ -2970,8 +3035,30 @@ if (!isValidConfig(config.FEISHU_APP_ID) || !isValidConfig(config.FEISHU_APP_SEC
 	console.error('  2. 编辑 .env 文件，填入真实的机器人凭据:');
 	console.error('     FEISHU_APP_ID=cli_your_actual_app_id');
 	console.error('     FEISHU_APP_SECRET=your_actual_app_secret');
+	console.error('     ALLOWED_USER_IDS=ou_你的open_id');
 	console.error('\n如不需要飞书集成，可以忽略此提示。\n');
 	process.exit(0); // 使用 exit(0) 表示正常退出，不是错误
+}
+
+// 私人模式：白名单强制必填（fail-closed）
+{
+	const allowFrom = getAllowFrom();
+	const rawAllow = (config.ALLOWED_USER_IDS || "").trim();
+	if (rawAllow === "*" || rawAllow.split(/[,，\s]+/).includes("*")) {
+		console.error("\n❌ 私人模式禁止 ALLOWED_USER_IDS=*（通配符会放开所有人）");
+		console.error("   请填写你的飞书 open_id，例如: ALLOWED_USER_IDS=ou_xxxxxxxx\n");
+		process.exit(1);
+	}
+	if (allowFrom.length === 0) {
+		console.error("\n┌──────────────────────────────────────────────────┐");
+		console.error("│  ❌ 未配置 ALLOWED_USER_IDS，拒绝启动（私人模式） │");
+		console.error("└──────────────────────────────────────────────────┘\n");
+		console.error("请在 feishu/.env 中设置白名单，例如:");
+		console.error("  ALLOWED_USER_IDS=ou_xxxxxxxx");
+		console.error("\n获取 open_id：先临时填入自己的 ID 后，也可在被拒绝日志中看到发送者 ID。");
+		console.error("或给机器人发一条消息，在飞书开放平台事件日志中查看 sender.open_id。\n");
+		process.exit(1);
+	}
 }
 
 // ── 启动 ─────────────────────────────────────────
@@ -2980,13 +3067,15 @@ const list = Object.entries(projectsConfig.projects)
 	.join("\n");
 const sttEngine = config.VOLC_STT_APP_ID ? "火山引擎豆包大模型" : "本地 whisper";
 const memEngine = memory ? `豆包 Embedding (${config.VOLC_EMBEDDING_MODEL})` : "未启用";
+const allowCount = getAllowFrom().length;
 console.log(`
 ┌──────────────────────────────────────────────────┐
-│  飞书 → Cursor Agent 中继服务 v5                 │
+│  飞书 → Cursor Agent 中继服务（私人模式）         │
 │  架构: OpenClaw 风格 (rules 自动加载)            │
 ├──────────────────────────────────────────────────┤
 │  模型: ${config.CURSOR_MODEL || getDefaultModel()}
 │  Key:  ...${config.CURSOR_API_KEY.slice(-8)}
+│  白名单: ${allowCount} 人（ALLOWED_USER_IDS）
 │  连接: 飞书 WebSocket 长连接 + Supervisor 重连
 │  收件: ${INBOX_DIR}
 │  语音: ${sttEngine}
