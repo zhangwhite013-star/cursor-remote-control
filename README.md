@@ -3,9 +3,12 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-blue.svg)](https://www.typescriptlang.org/)
 [![Bun](https://img.shields.io/badge/Bun-1.x-333333.svg)](https://bun.sh)
-通过 IM 平台远程控制 Cursor AI Agent 的中继服务。已支持飞书、钉钉、企业微信、微信个人号、Telegram，架构可扩展至更多渠道。
 
-在手机上发消息，你的 Mac 就自动写代码、审文档、执行任务。将 Cursor 变成你的**私人 AI 战略合伙人**，随时随地通过 IM 调用。
+通过 **飞书** 远程控制 Cursor AI Agent 的私人中继服务。
+
+> **私人模式**：默认只维护飞书；`ALLOWED_USER_IDS` 强制白名单；OpenAI bridge 仅绑定 `127.0.0.1`。钉钉 / 企微 / 微信 / Telegram 目录保留但不纳入日常运维。详见 [SECURITY.md](./SECURITY.md)。
+
+在手机上发消息，你的 Mac 就自动写代码、审文档、执行任务。将 Cursor 变成你的**私人 AI 战略合伙人**，随时随地通过飞书调用。
 
 **两种远程模式**：
 - **Agent CLI 模式**：通过 IM 启动独立的 Cursor Agent 会话，适合新任务
@@ -20,15 +23,10 @@
 ```
 飞书 ────── WebSocket ─────┐
                            │
-钉钉 ────── Stream ────────┤
-                           │
-企业微信 ── WebSocket ─────┤
-                           ├──→ Cursor CLI ──→ 本地 Cursor IDE
-微信 ────── HTTP Poll ─────┤          │
+（其他 IM 目录保留未维护）  ├──→ Cursor CLI ──→ 本地 Cursor IDE
                            │          │
-Telegram ── Bot API ───────┤          │
                            │          │
-更多渠道... ────────────────┘          │
+                           └──────────┤
                                       │
         ┌─────────────────────────────┘
         │
